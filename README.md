@@ -21,6 +21,13 @@
 - 010：sink 完整实现方案（API、阶段、go/no-go）
 - 011：本仓库归属与骨架设计
 
+## 事件发现
+
+`sink.Discover` / `DiscoverDispatch` 采用两层策略：
+
+1. 从 `IConnectionPointContainer.EnumConnectionPoints` 直接取事件 IID；
+2. 再由对象类型信息所属 `ITypeLib.GetTypeInfoOfGuid(EventIID)` 反查事件接口，补齐 DISPID/名称表。若组件没有 TypeLib，仍返回已实证的 IID，调用方可显式传 DISPID。
+
 ## 约定
 
 - Windows only；x86（386）与 amd64 双目标，RTX 场景用 386。

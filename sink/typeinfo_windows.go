@@ -26,6 +26,32 @@ type enumConnectionPointsVtbl struct {
 	Clone          uintptr
 }
 
+// iTypeLib / iTypeLibVtbl 是 go-ole v1.3.0 未封装的 ITypeLib 最小投影。
+// 只用 GetTypeInfoOfGuid 按事件 IID 查接口类型信息。
+type iTypeLib struct {
+	ole.IUnknown
+}
+
+type iTypeLibVtbl struct {
+	QueryInterface    uintptr
+	AddRef            uintptr
+	Release           uintptr
+	GetTypeInfoCount  uintptr
+	GetTypeInfo       uintptr
+	GetTypeInfoType   uintptr
+	GetTypeInfoOfGuid uintptr
+	GetLibAttr        uintptr
+	GetTypeComp       uintptr
+	GetDocumentation  uintptr
+	IsName            uintptr
+	FindName          uintptr
+	ReleaseTLibAttr   uintptr
+}
+
+func (v *iTypeLib) VTable() *iTypeLibVtbl {
+	return (*iTypeLibVtbl)(unsafe.Pointer(v.RawVTable))
+}
+
 // connectionIID 调 IConnectionPoint::GetConnectionInterface。
 // go-ole 的同名方法实现是错的（直接调 Release），这里走 vtable。
 //
@@ -133,6 +159,71 @@ func dispatchTypeInfo(disp *ole.IDispatch, index uint32) (*ole.ITypeInfo, error)
 		return nil, fmt.Errorf("IDispatch.GetTypeInfo: nil type info")
 	}
 	return out, nil
+}
+
+// containingTypeLib 从接口/类 ITypeInfo 取所属 TypeLib。
+func containingTypeLib(ti *ole.ITypeInfo) (*iTypeLib, error) {
+	var lib *iTypeLib
+	var index uint32
+	vt := ti.VTable()
+	hr, _, _ := syscall.Syscall(vt.GetContainingTypeLib, 3,
+		uintptr(unsafe.Pointer(ti)),
+		uintptr(unsafe.Pointer(&lib)),
+		uintptr(unsafe.Pointer(&index)))
+	if err := hrError("ITypeInfo.GetContainingTypeLib", hr); err != nil {
+		return nil, err
+	}
+	if lib == nil {
+		return nil, fmt.Errorf("ITypeInfo.GetContainingTypeLib: nil type library")
+	}
+	return lib, nil
+}
+
+// typeInfoOfGUID 在同一个 TypeLib 内按 IID 查 ITypeInfo。
+func typeInfoOfGUID(lib *iTypeLib, iidStr string) (*ole.ITypeInfo, error) {
+	guid, err := ole.CLSIDFromString(iidStr)
+	if err != nil {
+		return nil, err
+	}
+	var out *ole.ITypeInfo
+	vt := lib.VTable()
+	hr, _, _ := syscall.Syscall(vt.GetTypeInfoOfGuid, 3,
+		uintptr(unsafe.Pointer(lib)),
+		uintptr(unsafe.Pointer(guid)),
+		uintptr(unsafe.Pointer(&out)))
+	if err := hrError("ITypeLib.GetTypeInfoOfGuid", hr); err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, fmt.Errorf("ITypeLib.GetTypeInfoOfGuid: nil type info for %s", iidStr)
+	}
+	return out, nil
+}
+
+// eventInfosByContainingTypeLib 用对象自身类型信息所在 TypeLib，按连接点事件 IID
+// 反查事件接口，补齐 DISPID/名称表。RTXSAPIObj 的 APIObj 没有 IProvideClassInfo，
+// 但 IDispatch::GetTypeInfo(0) 与事件接口同属 RTXSAPILib，因此这条路径可用。
+func eventInfosByContainingTypeLib(disp *ole.IDispatch, iid string) ([]EventInfo, error) {
+	ti, err := dispatchTypeInfo(disp, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer ti.Release()
+
+	lib, err := containingTypeLib(ti)
+	if err != nil {
+		return nil, err
+	}
+	defer lib.Release()
+
+	eventTI, err := typeInfoOfGUID(lib, iid)
+	if err != nil {
+		return nil, err
+	}
+	defer eventTI.Release()
+
+	_, infos, err := eventInfoFromTypeInfo(eventTI)
+	return infos, err
 }
 
 func implTypeFlags(ti *ole.ITypeInfo, index uint32) (int32, error) {
@@ -253,7 +344,14 @@ func eventInfoFromTypeInfo(ti *ole.ITypeInfo) (string, []EventInfo, error) {
 // 失败再退回 ITypeInfo SOURCE 接口枚举。
 func discoverEvent(disp *ole.IDispatch) (string, []EventInfo, error) {
 	if iids, err := connectionPointIIDs(disp); err == nil && len(iids) > 0 {
-		return iids[0], nil, nil
+		iid := iids[0]
+		infos, infoErr := eventInfosByContainingTypeLib(disp, iid)
+		if infoErr != nil {
+			// IID 已由连接点实证，DISPID 表拿不到不应让整个 Discover 失败；
+			// 让调用方退回显式 DISPID。
+			return iid, nil, nil
+		}
+		return iid, infos, nil
 	}
 	return discoverEventByTypeInfo(disp)
 }

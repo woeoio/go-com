@@ -127,6 +127,22 @@ func TestT1T2T3RTXAPIObj(t *testing.T) {
 	if iid == "" {
 		t.Fatal("T3: EventIID 为空")
 	}
+	wantEvents := map[string]int32{
+		"OnRecvMessage": 1,
+		"OnAppStop":     2,
+	}
+	for name, wantDispID := range wantEvents {
+		found := false
+		for _, info := range infos {
+			if strings.EqualFold(info.Name, name) && info.DispID == wantDispID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("T3: 未发现事件 %s/DispID=%d，实际 events=%+v", name, wantDispID, infos)
+		}
+	}
 
 	// T4 前置：用发现的 IID 真做一次 Advise/Unadvise，验证 IID 不是误读。
 	conn, err := sink.Subscribe(sink.Config{
