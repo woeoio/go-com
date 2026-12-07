@@ -16,6 +16,8 @@ RTX 组件是 32 位，必须 `GOARCH=386`。事件源是 `rootObj.CreateAPIObj`
 | T3 事件 DISPID 名称表 | PASS | 用对象类型信息所属 `ITypeLib.GetTypeInfoOfGuid` 按事件 IID 反查：`OnRecvMessage` DispID=1，`OnAppStop` DispID=2 |
 | T4 Advise/Unadvise | PASS | 用发现的 EventIID 调 `sink.Subscribe` 成功建立/关闭连接点订阅，证明 IID 不是误读 |
 | T5 真实 Server 注册 | PASS | `GOCOM_RTX_SERVER=192.168.168.232` 下 `RegisterApp` 成功，`UnRegisterApp` 清理成功；事件泵在注册期间稳定，未收到消息符合预期 |
+| T6 OnRecvMessage 端到端 | PASS | rtx-proto 模拟 `Dong` 登录并发 IM 给 `dzh`；sink 收到 `OnRecvMessage`，解析出 `Sender=Dong`、`Receivers=dzh`、`Content` 为完整 RTXCData |
+| 72h 老化进程 | RUNNING | `examples/rtx/cmd/aging`：一个 rtx-proto 长连接每 3 秒发一次 IM、30 分钟重订阅一次、1 分钟输出一次 goroutine/内存指标 |
 
 ## 本次发现
 
@@ -24,6 +26,10 @@ RTX 组件是 32 位，必须 `GOARCH=386`。事件源是 `rootObj.CreateAPIObj`
 - 事件 IID 优先从连接点枚举获取，不依赖 TypeLib；这样 test-com-server（无 TypeLib）和 RTX（无 IProvideClassInfo）都能自动发现。
 - DISPID/名称表通过 `ITypeInfo.GetContainingTypeLib` → `ITypeLib.GetTypeInfoOfGuid(EventIID)` 补齐；拿不到时 `Discover` 仍返回 IID，调用方可显式传 DISPID。
 - RTX Server 的 `RegisterApp` 要求 `AppName` 是服务端认可的名称；任意自定义名会报“无效的应用名”。SDK 文档示例名 `RTXSTestApp` 可用。`ServerPort` 文档类型是 `short`，Go 侧应传 `int16`。
+- RTXSAPIObj 的事件经 STA 消息队列投递；仅在 Go goroutine 上 `runtime.LockOSThread` + `CoInitializeEx` 不够，必须在同一线程周期性调用 `sink.PumpSTA()`，否则 `OnRecvMessage` 不会到达。C# WinForms / VB6 示例能收到，是因为它们自带 Windows 消息循环。
+- `IRTXSAPIMessage` 这类接口参数只在 COM 回调期间有效。`sink.convertArgs` 现在会对 `IDispatch`/`IUnknown` 参数先 `AddRef`，消费方用完必须 `Release`。
+- rtx-proto 的 0412 密码派生在新环境需要修正：非空密码按 **16 字节固定缓冲区**派生，即 `Kpwd = MD5(password + NUL padding to 16B)`；密码 `0` 对应 `MD5("0" + 15×NUL)`。空密码仍为 `MD5("")`。
+- 老化进程使用 rtxcli 新增的 `-repeat` 模式：登录一次后长连接高频发送，避免每 3 秒重新登录（登录握手本身约 15 秒）。rtxcli 输出 `SEND text=...`，老化进程据此校验事件前缀。
 
 ## 运行
 
@@ -31,9 +37,38 @@ RTX 组件是 32 位，必须 `GOARCH=386`。事件源是 `rootObj.CreateAPIObj`
 # 不依赖 RTX Server 在线：T1–T4
 GOARCH=386 go test -tags=integration -count=1 -v ./examples/rtx
 
-# 连接真实 RTX Server：追加 T5（默认跳过）
+# 连接真实 RTX Server：追加 T5/T6（默认跳过）
 GOCOM_RTX_SERVER=192.168.168.232 GOARCH=386 \
-  go test -tags=integration -count=1 -v -run TestT5 ./examples/rtx
+  go test -tags=integration -count=1 -v -run 'TestT5|TestT6' ./examples/rtx
+```
+
+T6 会用 `GOCOM_RTXCLI` 指定的 rtx-proto 客户端发消息，默认路径：
+
+```
+D:/code/rtx/rtx-proto/rtxclient/cmd/rtxcli/rtxcli.exe
+```
+
+## 72 小时老化
+
+构建：
+
+```bash
+GOARCH=386 go build -o .tmp/rtx-aging.exe ./examples/rtx/cmd/aging
+```
+
+启动（会打开一个可见控制台窗口）：
+
+```powershell
+Start-Process -FilePath 'D:\code\go\go-com\.tmp\rtx-aging.exe' `
+  -ArgumentList @('-duration','72h','-send-every','3s','-resubscribe-every','30m','-status-every','1m','-log','D:\code\go\go-com\.tmp\rtx-aging-72h-3s.log') `
+  -WorkingDirectory 'D:\code\go\go-com' -WindowStyle Normal
+```
+
+也可手工命令行启动：
+
+```cmd
+cd /d D:\code\go\go-com
+.tmp\rtx-aging.exe -duration 72h -send-every 3s -resubscribe-every 30m -status-every 1m -log .tmp\rtx-aging-72h-3s.log
 ```
 
 T5 可用环境变量：

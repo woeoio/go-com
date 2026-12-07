@@ -25,10 +25,24 @@ func convertArgs(params *vtable.RawDISPPARAMS) []VariantValue {
 	for i := 0; i < n; i++ {
 		items := unsafe.Slice(params.Rgvarg, n)
 		raw := (*ole.VARIANT)(unsafe.Pointer(&items[n-1-i]))
-		out[i] = VariantValue{
+		v := VariantValue{
 			VType: uint16(raw.VT),
 			Value: raw.Value(),
 		}
+		// COM 事件参数里的接口指针只在回调期间有效。sink 把事件交给异步
+		// handler 前必须先 AddRef，否则 RTXSAPIObj::OnRecvMessage(IRTXSAPIMessage*)
+		// 这类参数在回调返回后即失效。消费方用完需 Release。
+		switch obj := v.Value.(type) {
+		case *ole.IDispatch:
+			if obj != nil {
+				obj.AddRef()
+			}
+		case *ole.IUnknown:
+			if obj != nil {
+				obj.AddRef()
+			}
+		}
+		out[i] = v
 	}
 	return out
 }

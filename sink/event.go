@@ -15,9 +15,11 @@ type VariantValue struct {
 
 // Event 是一次 COM 事件分派。
 type Event struct {
-	DispID int32          // 事件 DISPID
-	Name   string         // 从 ITypeInfo 解析的名字，失败为空
-	Args   []VariantValue // 已按自然序排列（DISPPARAMS 逆序已修正）
+	DispID int32  // 事件 DISPID
+	Name   string // 从 ITypeInfo 解析的名字，失败为空
+	// Args 已按自然序排列（DISPPARAMS 逆序已修正）。
+	// 其中 IDispatch/IUnknown 参数已由 sink AddRef，消费方用完后必须 Release。
+	Args []VariantValue
 }
 
 // Handler 处理一次事件。返回 error 只用于记录/上报，不影响 COM 回调线程。

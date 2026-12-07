@@ -15,6 +15,9 @@ examples/testcomserver/bin/
 # 本地临时下载/构建产物
 /.tmp/
 
+# RTX Server SDK 运行时日志
+/AppLogs/
+
 # IDE / OS
 .idea/
 .vscode/

@@ -21,12 +21,14 @@
 - 010：sink 完整实现方案（API、阶段、go/no-go）
 - 011：本仓库归属与骨架设计
 
-## 事件发现
+## 事件发现与 STA
 
 `sink.Discover` / `DiscoverDispatch` 采用两层策略：
 
 1. 从 `IConnectionPointContainer.EnumConnectionPoints` 直接取事件 IID；
 2. 再由对象类型信息所属 `ITypeLib.GetTypeInfoOfGuid(EventIID)` 反查事件接口，补齐 DISPID/名称表。若组件没有 TypeLib，仍返回已实证的 IID，调用方可显式传 DISPID。
+
+部分组件（如 RTXSAPIObj）把事件投递到创建对象的 STA 消息队列。调用方需在创建/订阅 COM 对象的线程上周期性调用 `sink.PumpSTA()`，否则 COM 回调不会到达。事件参数里的 `IDispatch`/`IUnknown` 由 `sink` AddRef，消费方用完需 Release。
 
 ## 约定
 
