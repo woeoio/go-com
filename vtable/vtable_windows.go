@@ -151,28 +151,34 @@ func dispGetTypeInfo(_ *uintptr) uintptr {
 	return hrPtr(comerr.E_NOTIMPL)
 }
 
-func dispGetIDsOfNames(this *ole.IUnknown, _ *ole.GUID, names []*uint16, namelen int, _ int, pdisp []int32) uintptr {
+// 注意：回调参数不能用 Go slice —— 386 下 syscall.NewCallback 要求每个参数
+// 不超过 uintptr（slice 是 12 字节），会直接 panic。COM 原生签名就是指针+计数，
+// 在回调内部用 unsafe.Slice 还原即可。
+func dispGetIDsOfNames(this *ole.IUnknown, _ *ole.GUID, names **uint16, namelen uint32, _ uint32, pdisp *int32) uintptr {
 	obj := fromThis(this)
 	ent, ok := obj.get()
 	if !ok || ent.cfg.GetIDs == nil {
 		return hrPtr(comerr.E_NOTIMPL)
 	}
-	goNames := make([]string, len(names))
-	for i, p := range names {
+	n := int(namelen)
+	wnames := unsafe.Slice(names, n)
+	ids := unsafe.Slice(pdisp, n)
+	goNames := make([]string, n)
+	for i, p := range wnames {
 		goNames[i] = ole.LpOleStrToString(p)
 	}
 	m := ent.cfg.GetIDs(obj, goNames)
-	for i, n := range goNames {
-		if id, ok := m[n]; ok && i < len(pdisp) {
-			pdisp[i] = id
-		} else {
+	for i, name := range goNames {
+		id, ok := m[name]
+		if !ok {
 			return hrPtr(comerr.E_INVALIDARG)
 		}
+		ids[i] = id
 	}
-	return uintptr(comerr.S_OK)
+	return hrPtr(comerr.S_OK)
 }
 
-func dispInvoke(this *ole.IUnknown, dispid int32, _ *ole.GUID, _ int, flags int16, dispparams *ole.DISPPARAMS, _ *ole.VARIANT, _ *ole.EXCEPINFO, _ *uint) uintptr {
+func dispInvoke(this *ole.IUnknown, dispid int32, _ *ole.GUID, _ uint32, flags int16, dispparams *ole.DISPPARAMS, _ *ole.VARIANT, _ *ole.EXCEPINFO, _ *uint32) uintptr {
 	obj := fromThis(this)
 	ent, ok := obj.get()
 	if !ok || ent.cfg.Invoke == nil {

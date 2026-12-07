@@ -7,8 +7,6 @@ import (
 	"unsafe"
 
 	ole "github.com/go-ole/go-ole"
-
-	"github.com/woeoio/go-com/internal/comerr"
 )
 
 // discoverEventIID 尝试从 COM 对象发现其默认事件接口 IID。
@@ -44,7 +42,7 @@ func discoverEventIID(disp *ole.IDispatch) (string, error) {
 // 完整枚举需自行调 vtable（二期）。调用方应显式传 EventIID + Handlers。
 func Discover(progID string) ([]EventInfo, error) {
 	hr := ole.CoInitializeEx(0, ole.COINIT_APARTMENTTHREADED)
-	if hr != nil && comerr.CodeOf(hr) != 1 {
+	if hr != nil && !coInitSFalse(hr) {
 		return nil, hr
 	}
 	defer ole.CoUninitialize()

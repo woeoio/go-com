@@ -53,6 +53,31 @@ func createTestObject() (*ole.IDispatch, error) {
 	return disp, nil
 }
 
+// createTestObjectWithCOM 与 createTestObject 相同，但返回 COM 初始化所有权，
+// 供需要严格配对 CoUninitialize 的事件测试使用。
+func createTestObjectWithCOM() (*ole.IDispatch, bool, error) {
+	owns, err := initCOM()
+	if err != nil {
+		return nil, false, fmt.Errorf("CoInitializeEx: %w", err)
+	}
+	unk, err := oleutil.CreateObject("TestCOM.Interface.ConnectionPoint")
+	if err != nil {
+		if owns {
+			ole.CoUninitialize()
+		}
+		return nil, false, fmt.Errorf("CreateObject: %w", err)
+	}
+	defer unk.Release()
+	disp, err := unk.QueryInterface(ole.IID_IDispatch)
+	if err != nil {
+		if owns {
+			ole.CoUninitialize()
+		}
+		return nil, false, fmt.Errorf("QueryInterface IDispatch: %w", err)
+	}
+	return disp, owns, nil
+}
+
 // callQueryValue 调用 QueryValue()，期望返回 999。
 func callQueryValue(disp *ole.IDispatch) (int64, error) {
 	v, err := oleutil.CallMethod(disp, "QueryValue")
@@ -60,7 +85,21 @@ func callQueryValue(disp *ole.IDispatch) (int64, error) {
 		return 0, err
 	}
 	defer v.Clear()
-	return v.Value().(int64), nil
+	// go-ole 在 386 下把 VT_I4 解成 int32，x64 下常见 int64；统一收敛成 int64。
+	switch n := v.Value().(type) {
+	case int32:
+		return int64(n), nil
+	case int64:
+		return n, nil
+	case int:
+		return int64(n), nil
+	case uint32:
+		return int64(n), nil
+	case uint64:
+		return int64(n), nil
+	default:
+		return 0, fmt.Errorf("QueryValue 返回意外类型 %T", n)
+	}
 }
 
 // fireEvent 调用 FireEvent()，触发 OnEvent(999)。

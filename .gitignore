@@ -12,6 +12,9 @@ coverage.out
 # test-com-server 二进制产物（外部工具，编译生成）
 examples/testcomserver/bin/
 
+# 本地临时下载/构建产物
+/.tmp/
+
 # IDE / OS
 .idea/
 .vscode/

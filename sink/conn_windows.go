@@ -23,6 +23,24 @@ var (
 	ErrBadConfig   = errors.New("sink: invalid config")
 )
 
+// coInitSFalse 识别 CoInitializeEx 的“本线程已初始化”返回值。
+// go-ole v1.3.0 把它包装成 *ole.OleError{Code:1}，Error() 文本却是
+// “函数不正确。”（FormatMessage 把 HRESULT 1 当 Win32 错误码），
+// 不能只靠 comerr.CodeOf（只认 comerr.Error）或字符串判断。
+func coInitSFalse(err error) bool {
+	if err == nil {
+		return false
+	}
+	if comerr.CodeOf(err) == comerr.S_FALSE {
+		return true
+	}
+	var oe *ole.OleError
+	if errors.As(err, &oe) && oe.Code() == 1 {
+		return true
+	}
+	return err.Error() == "S_FALSE"
+}
+
 // sinkObject 是送到 COM 的事件接收器：vtable.DispatchObject 必须是第一个字段。
 type sinkObject struct {
 	vtable.DispatchObject
@@ -60,7 +78,7 @@ func Subscribe(cfg Config) (*Conn, error) {
 
 	// 1. COM 初始化（STA）
 	hr := ole.CoInitializeEx(0, ole.COINIT_APARTMENTTHREADED)
-	if hr != nil && comerr.CodeOf(hr) != 1 { // 1 = S_FALSE（本线程已初始化）
+	if hr != nil && !coInitSFalse(hr) {
 		return nil, fmt.Errorf("sink: CoInitializeEx: %w", hr)
 	}
 	ownsCOM := hr == nil
@@ -185,7 +203,7 @@ func (c *Conn) onGetIDs(_ *vtable.DispatchObject, names []string) map[string]int
 // pump 在独立 goroutine 上顺序执行处理器。
 func (c *Conn) pump() {
 	defer c.wg.Done()
-	defer close(c.done)
+	// done 由 Close 关闭；pump 不能再 close，否则 Close 会 panic。
 	ctx := context.Background()
 	for {
 		select {
