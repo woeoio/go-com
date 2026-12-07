@@ -35,9 +35,14 @@ type msg struct {
 
 // PumpSTA 处理当前 STA 线程 windows 消息队列中的一条消息。
 //
-// 连接点事件有些组件直接在回调线程调用 sink，有些（如 RTXSAPIObj）会通过
-// STA 消息队列投递。后者必须在创建/订阅 COM 对象的线程上调用本函数，
-// 否则 Invoke 永远不会到达。
+// 这是 COM 连接点事件的通用机制，不是某个组件的独有行为：当事件源与 sink
+// 分处不同 apartment，且 sink 位于 STA 时，COM 会把回调 marshal 成窗口消息
+// 投进该 STA 的隐藏队列；不泵则 Advise 成功但 Invoke 永远不会到达。
+// 若事件源与 sink 在同一 STA 线程（如同线程直接触发），或 sink 在 MTA，
+// 则不需要本函数。详见仓库 README「STA 消息泵：什么时候必须」。
+//
+// 调用约束：必须在创建/订阅 COM 对象的同一个 OS 线程上调用（配合
+// runtime.LockOSThread），否则 STA 与消息队列错位。
 //
 // 返回 true 表示本轮处理了消息；调用方可在事件等待循环里配合 ticker 反复调用。
 func PumpSTA() bool {

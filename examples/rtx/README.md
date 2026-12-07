@@ -26,7 +26,7 @@ RTX 组件是 32 位，必须 `GOARCH=386`。事件源是 `rootObj.CreateAPIObj`
 - 事件 IID 优先从连接点枚举获取，不依赖 TypeLib；这样 test-com-server（无 TypeLib）和 RTX（无 IProvideClassInfo）都能自动发现。
 - DISPID/名称表通过 `ITypeInfo.GetContainingTypeLib` → `ITypeLib.GetTypeInfoOfGuid(EventIID)` 补齐；拿不到时 `Discover` 仍返回 IID，调用方可显式传 DISPID。
 - RTX Server 的 `RegisterApp` 要求 `AppName` 是服务端认可的名称；任意自定义名会报“无效的应用名”。SDK 文档示例名 `RTXSTestApp` 可用。`ServerPort` 文档类型是 `short`，Go 侧应传 `int16`。
-- RTXSAPIObj 的事件经 STA 消息队列投递；仅在 Go goroutine 上 `runtime.LockOSThread` + `CoInitializeEx` 不够，必须在同一线程周期性调用 `sink.PumpSTA()`，否则 `OnRecvMessage` 不会到达。C# WinForms / VB6 示例能收到，是因为它们自带 Windows 消息循环。
+- RTXSAPIObj 的事件经 STA 消息队列投递（**这是 COM 连接点事件的通用机制，非 RTX 独有**；完整判定表见仓库根目录 `README.md` 的「STA 消息泵：什么时候必须」）。仅在 Go goroutine 上 `runtime.LockOSThread` + `CoInitializeEx` 不够，必须在同一线程周期性调用 `sink.PumpSTA()`，否则 `OnRecvMessage` 不会到达。C# WinForms / VB6 示例能收到，是因为它们自带 Windows 消息循环。
 - `IRTXSAPIMessage` 这类接口参数只在 COM 回调期间有效。`sink.convertArgs` 现在会对 `IDispatch`/`IUnknown` 参数先 `AddRef`，消费方用完必须 `Release`。
 - rtx-proto 的 0412 密码派生在新环境需要修正：非空密码按 **16 字节固定缓冲区**派生，即 `Kpwd = MD5(password + NUL padding to 16B)`；密码 `0` 对应 `MD5("0" + 15×NUL)`。空密码仍为 `MD5("")`。
 - 老化进程使用 rtxcli 新增的 `-repeat` 模式：登录一次后长连接高频发送，避免每 3 秒重新登录（登录握手本身约 15 秒）。rtxcli 输出 `SEND text=...`，老化进程据此校验事件前缀。

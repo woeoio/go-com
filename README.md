@@ -21,14 +21,36 @@
 - 010：sink 完整实现方案（API、阶段、go/no-go）
 - 011：本仓库归属与骨架设计
 
-## 事件发现与 STA
+## 事件发现
 
 `sink.Discover` / `DiscoverDispatch` 采用两层策略：
 
 1. 从 `IConnectionPointContainer.EnumConnectionPoints` 直接取事件 IID；
 2. 再由对象类型信息所属 `ITypeLib.GetTypeInfoOfGuid(EventIID)` 反查事件接口，补齐 DISPID/名称表。若组件没有 TypeLib，仍返回已实证的 IID，调用方可显式传 DISPID。
 
-部分组件（如 RTXSAPIObj）把事件投递到创建对象的 STA 消息队列。调用方需在创建/订阅 COM 对象的线程上周期性调用 `sink.PumpSTA()`，否则 COM 回调不会到达。事件参数里的 `IDispatch`/`IUnknown` 由 `sink` AddRef，消费方用完需 Release。
+## STA 消息泵：什么时候必须
+
+**这不是 RTX 独有，而是 COM 连接点事件的通用规则**：只要 sink 位于 STA，且事件由另一个 apartment / 线程跨线程投递过来，COM 就把回调打包成一条窗口消息投进该 STA 的隐藏消息队列。这个队列**必须由 STA 线程自己泵**（`PeekMessage` + `DispatchMessage`）才会出队，否则 `Advise` 会成功、回调却永远不触发——表现就是"注册成功但收不到事件"。
+
+判定表：
+
+| 场景 | 是否需要 `sink.PumpSTA()` |
+|---|---|
+| sink 与事件源在**同一 STA 线程**（同线程直接触发） | 否 —— 直接虚表调用，不过 marshal |
+| 跨线程 / 跨 apartment → sink 在 **STA** | **是** —— 消息不泵就滞留在队列 |
+| sink 在 **MTA**（`COINIT_MULTITHREADED`） | 否 —— RPC 工作线程直接回调，但 handler 必须线程安全 |
+| **vtable 事件**（如 RTXC 客户端 SDK） | 通常否 —— 直接函数指针，但仍受线程亲和性约束 |
+
+为什么在 VB6 / C# 里"从来没这回事"：VB6 窗体、WinForms / WPF 的 `Application.Run()` 本身就带消息循环，框架替你泵了。go-ole 只做了 `CoInitializeEx`，它建立 STA 但**不提供消息循环**，所以这一环要调用方自己补。
+
+用法要点：
+
+- 在创建 / 订阅 COM 对象的**同一线程**上调用 `sink.PumpSTA()`，不能挪到别的 goroutine。
+- 该线程必须 `runtime.LockOSThread()` 固定 OS 线程，否则 goroutine 迁移会让 STA 与队列错位。
+- 在事件等待循环里配合 ticker 反复调用（如 10ms），或嵌入自己的消息循环。
+- 事件参数里的 `IDispatch` / `IUnknown` 只在回调期间有效；`sink` 会先 `AddRef`，消费方用完必须 `Release`。
+
+本项目实测对照：`examples/testcomserver` 的 `FireEvent()` 由测试在同一线程调用，属表中第一行，不加泵也能收到；`examples/rtx` 的 `OnRecvMessage` 由 RTX Server 从另一个线程推过来，属第二行，加了 `sink.PumpSTA()` 才通。
 
 ## 约定
 
