@@ -1,0 +1,246 @@
+//go:build windows
+
+package sink
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	ole "github.com/go-ole/go-ole"
+
+	"github.com/woeoio/go-com/internal/comerr"
+	"github.com/woeoio/go-com/vtable"
+)
+
+var (
+	ErrClosed      = errors.New("sink: connection closed")
+	ErrNoEventIID  = errors.New("sink: event IID not found; pass Config.EventIID")
+	ErrBadConfig   = errors.New("sink: invalid config")
+)
+
+// sinkObject 是送到 COM 的事件接收器：vtable.DispatchObject 必须是第一个字段。
+type sinkObject struct {
+	vtable.DispatchObject
+	conn *Conn
+}
+
+// Conn 是一条已建立的事件订阅。Close 后不可复用。
+type Conn struct {
+	disp     *ole.IDispatch
+	point    *ole.IConnectionPoint
+	cookie   uint32
+	sinkObj  *sinkObject
+	events   chan Event
+	handlers map[int32]Handler
+	names    map[int32]string
+
+	closed   int32
+	done     chan struct{}
+	closeOnce sync.Once
+	wg       sync.WaitGroup
+
+	// 拥有 COM 初始化：true 表示本 Conn 调用了 CoInitialize，Close 时要 CoUninitialize
+	ownsCOM bool
+}
+
+// Subscribe 创建对象、发现事件、建立连接、启动事件泵。
+// 必须在 STA 线程调用（内部会 CoInitialize）。
+func Subscribe(cfg Config) (*Conn, error) {
+	if cfg.Channel <= 0 {
+		cfg.Channel = 1024
+	}
+	if len(cfg.Handlers) == 0 {
+		return nil, ErrBadConfig
+	}
+
+	// 1. COM 初始化（STA）
+	hr := ole.CoInitializeEx(0, ole.COINIT_APARTMENTTHREADED)
+	if hr != nil && comerr.CodeOf(hr) != 1 { // 1 = S_FALSE（本线程已初始化）
+		return nil, fmt.Errorf("sink: CoInitializeEx: %w", hr)
+	}
+	ownsCOM := hr == nil
+
+	// 2. 获取事件源 IDispatch
+	var disp *ole.IDispatch
+	var err error
+	if cfg.Dispatch != nil {
+		var ok bool
+		disp, ok = cfg.Dispatch.(*ole.IDispatch)
+		if !ok {
+			return nil, ErrBadConfig
+		}
+	} else if cfg.ProgID != "" {
+		disp, err = createFromProgID(cfg.ProgID)
+	} else if cfg.CLSID != "" {
+		disp, err = createFromCLSID(cfg.CLSID)
+	} else {
+		err = ErrBadConfig
+	}
+	if err != nil {
+		if ownsCOM {
+			ole.CoUninitialize()
+		}
+		return nil, fmt.Errorf("sink: create object: %w", err)
+	}
+	if disp == nil {
+		if ownsCOM {
+			ole.CoUninitialize()
+		}
+		return nil, ErrBadConfig
+	}
+
+	// 3. 发现事件 IID
+	iidStr := cfg.EventIID
+	if iidStr == "" {
+		iidStr, err = discoverEventIID(disp)
+		if err != nil {
+			disp.Release()
+			if ownsCOM {
+				ole.CoUninitialize()
+			}
+			return nil, err
+		}
+	}
+	iid, err := ole.CLSIDFromString(iidStr)
+	if err != nil {
+		disp.Release()
+		if ownsCOM {
+			ole.CoUninitialize()
+		}
+		return nil, fmt.Errorf("sink: bad EventIID %q: %w", iidStr, err)
+	}
+
+	// 4. 构造 Conn 与 sink 对象
+	c := &Conn{
+		disp:     disp,
+		events:   make(chan Event, cfg.Channel),
+		handlers: make(map[int32]Handler, len(cfg.Handlers)),
+		names:    make(map[int32]string, len(cfg.Handlers)),
+		done:     make(chan struct{}),
+		ownsCOM:  ownsCOM,
+	}
+	for id, h := range cfg.Handlers {
+		c.handlers[id] = h
+	}
+
+	c.sinkObj = &sinkObject{conn: c}
+	c.sinkObj.Init(vtable.Config{
+		IID:    iid,
+		Invoke: c.onInvoke,
+		GetIDs: c.onGetIDs,
+	})
+
+	// 5. 建立连接点订阅
+	point, cookie, err := advise(disp, iid, c.sinkObj.AsUnknown())
+	if err != nil {
+		c.sinkObj.Release()
+		disp.Release()
+		if ownsCOM {
+			ole.CoUninitialize()
+		}
+		return nil, fmt.Errorf("sink: advise: %w", err)
+	}
+	c.point = point
+	c.cookie = cookie
+
+	// 6. 启动事件泵（在工作 goroutine 上跑处理器，COM 回调线程只塞 channel）
+	c.wg.Add(1)
+	go c.pump()
+
+	return c, nil
+}
+
+// onInvoke 是 COM 事件回调（运行在 COM/STA 线程）。
+// 纪律：只做参数解析 + 塞 channel，绝不做慢操作或业务处理。
+func (c *Conn) onInvoke(this *vtable.DispatchObject, dispID int32, flags int16, params *vtable.RawDISPPARAMS) int32 {
+	if atomic.LoadInt32(&c.closed) != 0 {
+		return comerr.S_OK
+	}
+	if _, ok := c.handlers[dispID]; !ok {
+		return comerr.S_OK // 未订阅的事件直接忽略，不报错干扰事件源
+	}
+	e := Event{
+		DispID: dispID,
+		Name:   c.names[dispID],
+		Args:   convertArgs(params),
+	}
+	select {
+	case c.events <- e:
+		return comerr.S_OK
+	default:
+		// 背压：channel 满，丢弃并返回 S_FALSE（不阻塞 COM 线程）
+		return comerr.S_FALSE
+	}
+}
+
+func (c *Conn) onGetIDs(_ *vtable.DispatchObject, names []string) map[string]int32 {
+	return nil // 事件订阅通常不需要按名字分派
+}
+
+// pump 在独立 goroutine 上顺序执行处理器。
+func (c *Conn) pump() {
+	defer c.wg.Done()
+	defer close(c.done)
+	ctx := context.Background()
+	for {
+		select {
+		case e := <-c.events:
+			if h := c.handlers[e.DispID]; h != nil {
+				_ = h(ctx, e)
+			}
+		case <-c.done:
+			return
+		}
+	}
+}
+
+// Close 退订并释放所有 COM 引用；幂等。
+func (c *Conn) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		atomic.StoreInt32(&c.closed, 1)
+		close(c.done)
+		c.wg.Wait()
+		// 从 channel 里 drain 掉残留事件（pump 已停）
+		for len(c.events) > 0 {
+			<-c.events
+		}
+		_ = unadvise(c.point, c.cookie)
+		c.sinkObj.Release()
+		c.disp.Release()
+		if c.ownsCOM {
+			ole.CoUninitialize()
+		}
+	})
+	return err
+}
+
+// Wait 阻塞直到事件泵退出。
+func (c *Conn) Wait() error {
+	<-c.done
+	return nil
+}
+
+// Running 报告连接是否仍在运行。
+func (c *Conn) Running() bool { return atomic.LoadInt32(&c.closed) == 0 }
+
+// Backlog 返回当前待处理事件数（用于健康指标）。
+func (c *Conn) Backlog() int { return len(c.events) }
+
+// drainTimeout 供测试/长稳使用：等待堆积事件排空，超时返回错误。
+func (c *Conn) drainTimeout(d time.Duration) error {
+	deadline := time.Now().Add(d)
+	for len(c.events) > 0 {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("sink: drain timeout, %d events left", len(c.events))
+		}
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
+	}
+	return nil
+}
