@@ -112,10 +112,11 @@ func Subscribe(cfg Config) (*Conn, error) {
 		return nil, ErrBadConfig
 	}
 
-	// 3. 发现事件 IID
+	// 3. 发现事件 IID 与 DISPID 名称表
 	iidStr := cfg.EventIID
+	var discovered []EventInfo
 	if iidStr == "" {
-		iidStr, err = discoverEventIID(disp)
+		iidStr, discovered, err = discoverEvent(disp)
 		if err != nil {
 			disp.Release()
 			if ownsCOM {
@@ -138,9 +139,12 @@ func Subscribe(cfg Config) (*Conn, error) {
 		disp:     disp,
 		events:   make(chan Event, cfg.Channel),
 		handlers: make(map[int32]Handler, len(cfg.Handlers)),
-		names:    make(map[int32]string, len(cfg.Handlers)),
+		names:    make(map[int32]string, len(cfg.Handlers)+len(discovered)),
 		done:     make(chan struct{}),
 		ownsCOM:  ownsCOM,
+	}
+	for _, info := range discovered {
+		c.names[info.DispID] = info.Name
 	}
 	for id, h := range cfg.Handlers {
 		c.handlers[id] = h

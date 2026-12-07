@@ -19,12 +19,14 @@ go-ole 官方 test-com-server 的 COMTestConnectionPoint：`QueryValue()→999`�
 3. **386 回调签名**：`syscall.NewCallback` 在 386 下不接受 slice 参数；`dispGetIDsOfNames` 改为原生指针+计数，回调内用 `unsafe.Slice` 还原。`dispInvoke` 的 LCID/argErr 也对齐为 `uint32`。
 4. **Close 幂等**：`pump` 原先也 `close(c.done)`，与 `Conn.Close` 重复关闭导致 panic；现由 `Close` 独占关闭。
 5. **VARIANT 类型**：386 下 `VT_I4` 解成 `int32`，`callQueryValue` 统一收敛到 `int64`。
+6. **事件 IID 发现**：comhost 没注册 TypeLib，`IProvideClassInfo.GetClassInfo` 报 `0x80131045`；改走 `IConnectionPointContainer.EnumConnectionPoints` 直接取 IID，不依赖 TypeLib。go-ole v1.3.0 的 `GetConnectionInterface` 声明/实现有误，本项目自己走 vtable。
+7. **Discover 生命周期**：`Discover`/`DiscoverEventIID` 只在自己成功 `CoInitializeEx`（S_OK）时 `CoUninitialize`，避免把调用方已初始化的 STA 关掉。
 
 ## 已验证事实
 
 - `TestS1Connect`：`QueryValue()=999`。
 - `TestS1RTXFallback`：RTX 服务端 SDK 根对象在 386 下创建成功。
-- `TestS2`（含在 S1 用例中）：一期自动发现按设计返回 `ErrNoEventIID`，调用方显式传 `EventIID`。
+- `TestS2`（含在 S1 用例中）：连接点自动发现 EventIID=`{A1B2C3D4-3333-3333-3333-00000000000F}`，与源码常量一致。
 - `TestS3OnEvent`：`sink.Subscribe` + `FireEvent()` 收到 `OnEvent(999)`，`DispID=1`，`VType=3`（VT_I4），参数自然序正确。
 - `go test ./...` 与 `go vet ./...` 在 amd64 / 386 双架构全绿。
 

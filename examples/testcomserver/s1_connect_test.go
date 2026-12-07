@@ -3,6 +3,7 @@
 package testcomserver
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/woeoio/go-com/sink"
@@ -29,13 +30,15 @@ func TestS1Connect(t *testing.T) {
 	}
 	t.Logf("S1 PASS: QueryValue()=999")
 
-	// S2：自动发现（一期按设计返回 ErrNoEventIID，调用方显式传 EventIID）
-	iid, err := sink.Discover("TestCOM.Interface.ConnectionPoint")
-	if err == nil {
-		t.Logf("S2 自动发现: %v", iid)
-	} else {
-		t.Logf("S2 需显式 EventIID（一期设计）: %v", err)
+	// S2：comhost 没注册 TypeLib，但连接点枚举能拿到事件 IID。
+	iid, err := sink.DiscoverEventIID("TestCOM.Interface.ConnectionPoint")
+	if err != nil {
+		t.Fatalf("S2 DiscoverEventIID 失败: %v", err)
 	}
+	if !strings.EqualFold(iid, TestEventIID) {
+		t.Fatalf("S2 EventIID = %s, want %s", iid, TestEventIID)
+	}
+	t.Logf("S2 PASS: 连接点自动发现 EventIID=%s", iid)
 }
 
 // TestS1RTXFallback 用真实 RTX 组件验证 go-ole 基础调用（S1 实质目标的备用路径）。
