@@ -30,8 +30,10 @@ const lifecycleCorrectGUID = "{216DB2B3-6337-48A9-8DBA-5B9DB53AD333}"
 //	  实验1 纯 SDK（Register 一次 + Start/Stop，无 sink）→ 同样第 65 轮满
 //	  实验2 同进程新建 APIObj（同 GUID）→ 第 1 轮就满
 //	  实验3 全新 GUID（同进程/新进程）→ 仍第 65 轮满
-//	结论：RTX SDK 对**每个进程的 StartApp 累计次数**有上限（约 64），
-//	跨 APIObj、跨 GUID 共享，StopApp/UnRegisterApp 均不释放该配额。
+//	结论：这是 SDK DLL 进程内的全局计数器——本进程 StartApp 累计约 64 次封顶，
+//	进程内跨 APIObj、跨 GUID 共享，StopApp/UnRegisterApp 均不释放；但进程退出即归零，
+//	新进程用同一个 GUID 立刻可从 0 开始（清空验证：撞满后 0 秒起新进程同 GUID 跑 5 轮全过）。
+//	非服务端僵尸注册、非 TTL 过期。
 //
 // 因此本测试定位为"探测 StartApp 进程级累计上限 + 验证上限内无泄漏"：
 //   - 循环跑 Start/Stop，触及 -17714 即记录边界并停止（已知 SDK 限制，非 go-com 缺陷）；
@@ -41,7 +43,8 @@ const lifecycleCorrectGUID = "{216DB2B3-6337-48A9-8DBA-5B9DB53AD333}"
 // 对正式项目的硬约束（比"注册持久化"更深一层）：
 //
 //	**长驻进程的 StartApp 累计次数不可超过约 64 次**，包括 OnAppStop 重连触发的
-//	StartApp。超过后该进程永久无法 StartApp，只能重启进程恢复。
+//	StartApp。设"重连次数上限（如 32）+ 到限主动退出由守护拉起"，重启后计数器归零、
+//	同一 GUID 立即可用（不是永久失效，是到点必须重启的运维约束）。
 //
 // 运行：
 //
