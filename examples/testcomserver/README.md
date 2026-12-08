@@ -42,3 +42,29 @@ GOARCH=386 go test -tags=integration -count=1 -v ./examples/testcomserver
 ```bash
 python register_hklm.py uninstall
 ```
+
+## 72h 长稳进程（test-com-server 侧）
+
+`cmd/aging` 是干净环境侧的长稳程序，与 `examples/rtx/cmd/aging` 配对，覆盖 010 规划里"两组件各跑 72h"的 test-com-server 一半。
+
+**和 RTX 侧的三个差异**（别照抄 RTX 那套）：
+
+1. 事件靠自己调 `FireEvent()` 触发，不需要 rtxcli 子进程 / 网络 / `RegisterApp`。
+2. `OnEvent` 是**同 STA 同线程同步回调**（见 `s2_event_test.go`），不走跨 apartment 消息队列，**不需要 `PumpSTA()`**；只有跨 apartment 投递的组件（如 RTX）才需要泵。
+3. 没有服务端注册持久化问题，`Close`/`Subscribe` 不产生僵尸注册记录。
+
+构建（必须 386，comhost 是 x86 + 32 位注册视图）：
+
+```bash
+GOARCH=386 go build -o .tmp/testcom-aging.exe ./examples/testcomserver/cmd/aging
+```
+
+手动启动：双击 `D:/code/go/go-com/.tmp/run-testcom-aging-72h.bat`。默认 72h、每 3s 一次 `FireEvent()`、30 分钟重订阅一次、1 分钟状态输出；参数可直接跟在 bat 后面透传，例如：
+
+```bat
+run-testcom-aging-72h.bat -duration 30s -fire-every 1s -resubscribe-every 3s -status-every 3s
+```
+
+日志三份：bat stdout → `testcom-aging-72h.log`、stderr → `testcom-aging-stderr.log`（崩了有堆栈）、程序自带 `-log` → `.tmp/testcom-aging-<时间戳>.log`。
+
+冒烟验证（2026-12-08）：12s / fire 1s / resub 3s 跑通，`fired=12 received=11`（重订阅窗口期丢帧属正常）、goroutine 稳定 3、heap 0.2→0.3MB、backlog 0、退出码 0。校验逻辑：`OnEvent` 参数必须 == 999，否则 FATAL 退出。
