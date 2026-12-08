@@ -18,9 +18,9 @@ import (
 )
 
 var (
-	ErrClosed      = errors.New("sink: connection closed")
-	ErrNoEventIID  = errors.New("sink: event IID not found; pass Config.EventIID")
-	ErrBadConfig   = errors.New("sink: invalid config")
+	ErrClosed     = errors.New("sink: connection closed")
+	ErrNoEventIID = errors.New("sink: event IID not found; pass Config.EventIID")
+	ErrBadConfig  = errors.New("sink: invalid config")
 )
 
 // coInitSFalse 识别 CoInitializeEx 的“本线程已初始化”返回值。
@@ -57,13 +57,16 @@ type Conn struct {
 	handlers map[int32]Handler
 	names    map[int32]string
 
-	closed   int32
-	done     chan struct{}
+	closed    int32
+	done      chan struct{}
 	closeOnce sync.Once
-	wg       sync.WaitGroup
+	wg        sync.WaitGroup
 
 	// 拥有 COM 初始化：true 表示本 Conn 调用了 CoInitialize，Close 时要 CoUninitialize
 	ownsCOM bool
+	// 拥有事件源对象：true 表示 disp 由 Subscribe 创建（ProgID/CLSID），Close 时释放；
+	// cfg.Dispatch 借出的对象为 false，由调用方负责释放。
+	ownsDisp bool
 }
 
 // Subscribe 创建对象、发现事件、建立连接、启动事件泵。
@@ -84,8 +87,12 @@ func Subscribe(cfg Config) (*Conn, error) {
 	ownsCOM := hr == nil
 
 	// 2. 获取事件源 IDispatch
+	// ownsDisp 区分所有权：cfg.Dispatch 是调用方借出的对象，Close 不释放；
+	// ProgID/CLSID 路径由本函数创建，Close 必须释放。借出对象被误释放会导致
+	// 再次 Subscribe 时 QueryInterface(IConnectionPointContainer) 报 E_NOINTERFACE。
 	var disp *ole.IDispatch
 	var err error
+	ownsDisp := false
 	if cfg.Dispatch != nil {
 		var ok bool
 		disp, ok = cfg.Dispatch.(*ole.IDispatch)
@@ -94,8 +101,10 @@ func Subscribe(cfg Config) (*Conn, error) {
 		}
 	} else if cfg.ProgID != "" {
 		disp, err = createFromProgID(cfg.ProgID)
+		ownsDisp = err == nil
 	} else if cfg.CLSID != "" {
 		disp, err = createFromCLSID(cfg.CLSID)
+		ownsDisp = err == nil
 	} else {
 		err = ErrBadConfig
 	}
@@ -118,7 +127,9 @@ func Subscribe(cfg Config) (*Conn, error) {
 	if iidStr == "" {
 		iidStr, discovered, err = discoverEvent(disp)
 		if err != nil {
-			disp.Release()
+			if ownsDisp {
+				disp.Release()
+			}
 			if ownsCOM {
 				ole.CoUninitialize()
 			}
@@ -127,7 +138,9 @@ func Subscribe(cfg Config) (*Conn, error) {
 	}
 	iid, err := ole.CLSIDFromString(iidStr)
 	if err != nil {
-		disp.Release()
+		if ownsDisp {
+			disp.Release()
+		}
 		if ownsCOM {
 			ole.CoUninitialize()
 		}
@@ -137,6 +150,7 @@ func Subscribe(cfg Config) (*Conn, error) {
 	// 4. 构造 Conn 与 sink 对象
 	c := &Conn{
 		disp:     disp,
+		ownsDisp: ownsDisp,
 		events:   make(chan Event, cfg.Channel),
 		handlers: make(map[int32]Handler, len(cfg.Handlers)),
 		names:    make(map[int32]string, len(cfg.Handlers)+len(discovered)),
@@ -161,7 +175,9 @@ func Subscribe(cfg Config) (*Conn, error) {
 	point, cookie, err := advise(disp, iid, c.sinkObj.AsUnknown())
 	if err != nil {
 		c.sinkObj.Release()
-		disp.Release()
+		if ownsDisp {
+			disp.Release()
+		}
 		if ownsCOM {
 			ole.CoUninitialize()
 		}
@@ -234,7 +250,9 @@ func (c *Conn) Close() error {
 		}
 		_ = unadvise(c.point, c.cookie)
 		c.sinkObj.Release()
-		c.disp.Release()
+		if c.ownsDisp {
+			c.disp.Release()
+		}
 		if c.ownsCOM {
 			ole.CoUninitialize()
 		}

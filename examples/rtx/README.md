@@ -17,7 +17,7 @@ RTX 组件是 32 位，必须 `GOARCH=386`。事件源是 `rootObj.CreateAPIObj`
 | T4 Advise/Unadvise | PASS | 用发现的 EventIID 调 `sink.Subscribe` 成功建立/关闭连接点订阅，证明 IID 不是误读 |
 | T5 真实 Server 注册 | PASS | `GOCOM_RTX_SERVER=192.168.168.232` 下 `RegisterApp` 成功，`UnRegisterApp` 清理成功；事件泵在注册期间稳定，未收到消息符合预期 |
 | T6 OnRecvMessage 端到端 | PASS | rtx-proto 模拟 `Dong` 登录并发 IM 给 `dzh`；sink 收到 `OnRecvMessage`，解析出 `Sender=Dong`、`Receivers=dzh`、`Content` 为完整 RTXCData |
-| 72h 老化进程 | RUNNING | `examples/rtx/cmd/aging`：一个 rtx-proto 长连接每 3 秒发一次 IM、30 分钟重订阅一次、1 分钟输出一次 goroutine/内存指标 |
+| 72h 老化进程 | RUNNING | `examples/rtx/cmd/aging`：一个 rtx-proto 长连接每 3 秒发一次 IM、30 分钟重订阅一次、1 分钟输出一次 goroutine/内存指标。曾于 30 分钟首轮重订阅时退出，已修复（见下） |
 
 ## 本次发现
 
@@ -28,6 +28,8 @@ RTX 组件是 32 位，必须 `GOARCH=386`。事件源是 `rootObj.CreateAPIObj`
 - RTX Server 的 `RegisterApp` 要求 `AppName` 是服务端认可的名称；任意自定义名会报“无效的应用名”。SDK 文档示例名 `RTXSTestApp` 可用。`ServerPort` 文档类型是 `short`，Go 侧应传 `int16`。
 - RTXSAPIObj 的事件经 STA 消息队列投递（**这是 COM 连接点事件的通用机制，非 RTX 独有**；完整判定表见仓库根目录 `README.md` 的「STA 消息泵：什么时候必须」）。仅在 Go goroutine 上 `runtime.LockOSThread` + `CoInitializeEx` 不够，必须在同一线程周期性调用 `sink.PumpSTA()`，否则 `OnRecvMessage` 不会到达。C# WinForms / VB6 示例能收到，是因为它们自带 Windows 消息循环。
 - `IRTXSAPIMessage` 这类接口参数只在 COM 回调期间有效。`sink.convertArgs` 现在会对 `IDispatch`/`IUnknown` 参数先 `AddRef`，消费方用完必须 `Release`。
+- **重订阅所有权 bug（已修复）**：`sink.Subscribe` 曾用 `Close` 释放调用方借出的 `cfg.Dispatch`，第二次订阅时 RTXSAPIObj 已失效，`QueryInterface(IConnectionPointContainer)` 报 E_NOINTERFACE，老化进程在 30 分钟首轮重订阅时退出并留下孤儿 rtxcli。现用 `ownsDisp` 区分所有权（借出不释放 / ProgID 自建才释放），并缓存首次发现的 EventIID 供重订阅复用（避免 `UnRegisterApp` 后类型信息失效 `0x800401FD`）。回归用例 `TestResubProbe` 覆盖这两种场景。
+- FATAL 路径的孤儿进程：`os.Exit` 跳过 defer，现改为显式 `fail()` 先 cancel rtxcli 子进程再退出。
 - rtx-proto 的 0412 密码派生在新环境需要修正：非空密码按 **16 字节固定缓冲区**派生，即 `Kpwd = MD5(password + NUL padding to 16B)`；密码 `0` 对应 `MD5("0" + 15×NUL)`。空密码仍为 `MD5("")`。
 - 老化进程使用 rtxcli 新增的 `-repeat` 模式：登录一次后长连接高频发送，避免每 3 秒重新登录（登录握手本身约 15 秒）。rtxcli 输出 `SEND text=...`，老化进程据此校验事件前缀。
 

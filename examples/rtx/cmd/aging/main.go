@@ -194,11 +194,20 @@ func main() {
 		}
 	}
 
+	// 事件 IID 只在启动期发现一次并缓存。重订阅时如果重新发现，需要先
+	// StopApp/UnRegisterApp，此时 RTXSAPIObj 的类型信息可能已失效
+	// （0x800401FD TYPE_E_LIBNOTREGISTERED），导致 Subscribe 失败退出。
+	eventIID, err := sink.DiscoverEventIIDFromDispatch(api)
+	if err != nil {
+		log.logf("FATAL: DiscoverEventIID: %v", err)
+		os.Exit(1)
+	}
 	infos, err := sink.DiscoverDispatch(api)
 	if err != nil {
 		log.logf("FATAL: DiscoverDispatch: %v", err)
 		os.Exit(1)
 	}
+	log.logf("event discovered: IID=%s", eventIID)
 	onRecvDispID := int32(0)
 	for _, info := range infos {
 		if strings.EqualFold(info.Name, "OnRecvMessage") {
@@ -226,7 +235,7 @@ func main() {
 		return hs
 	}
 
-	conn, err := sink.Subscribe(sink.Config{Dispatch: api, Handlers: makeHandlers(), Channel: 256})
+	conn, err := sink.Subscribe(sink.Config{Dispatch: api, EventIID: eventIID, Handlers: makeHandlers(), Channel: 256})
 	if err != nil {
 		log.logf("FATAL: sink.Subscribe: %v", err)
 		os.Exit(1)
@@ -290,9 +299,17 @@ func main() {
 	pr, pw := io.Pipe()
 	senderCmd.Stdout = pw
 	senderCmd.Stderr = pw
-	if err := senderCmd.Start(); err != nil {
-		log.logf("FATAL: start rtxcli: %v", err)
+
+	// os.Exit 会跳过 defer， senderCancel 必须显式调用，否则 FATAL 时
+	// rtxcli 子进程会变成孤儿继续发消息（曾留下 PID 残留）。
+	fail := func(format string, args ...any) {
+		senderCancel()
+		log.logf("FATAL: "+format, args...)
 		os.Exit(1)
+	}
+
+	if err := senderCmd.Start(); err != nil {
+		fail("start rtxcli: %v", err)
 	}
 	log.logf("sender started: prefix=%s interval=%s", prefix, o.sendEvery)
 
@@ -407,8 +424,7 @@ func main() {
 		case err := <-senderDone:
 			log.logf("sender exited err=%v", err)
 			if !stopping {
-				log.logf("FATAL: sender 提前退出，老化停止")
-				os.Exit(1)
+				fail("sender 提前退出，老化停止")
 			}
 			return
 
@@ -427,14 +443,12 @@ func main() {
 				registered = false
 			}
 			_ = conn.Close()
-			conn, err = sink.Subscribe(sink.Config{Dispatch: api, Handlers: makeHandlers(), Channel: 256})
+			conn, err = sink.Subscribe(sink.Config{Dispatch: api, EventIID: eventIID, Handlers: makeHandlers(), Channel: 256})
 			if err != nil {
-				log.logf("FATAL: resubscribe failed: %v", err)
-				os.Exit(1)
+				fail("resubscribe failed: %v", err)
 			}
 			if err := startApp(); err != nil {
-				log.logf("FATAL: restart app failed: %v", err)
-				os.Exit(1)
+				fail("restart app failed: %v", err)
 			}
 			log.logf("resubscribe done")
 
