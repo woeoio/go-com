@@ -18,6 +18,7 @@ RTX 组件是 32 位，必须 `GOARCH=386`。事件源是 `rootObj.CreateAPIObj`
 | T5 真实 Server 注册 | PASS | `GOCOM_RTX_SERVER=192.168.168.232` 下 `RegisterApp` 成功，`UnRegisterApp` 清理成功；事件泵在注册期间稳定，未收到消息符合预期 |
 | T6 OnRecvMessage 端到端 | PASS | rtx-proto 模拟 `Dong` 登录并发 IM 给 `dzh`；sink 收到 `OnRecvMessage`，解析出 `Sender=Dong`、`Receivers=dzh`、`Content` 为完整 RTXCData |
 | T7 反复订阅/退订 100 次 | PASS | `rtx_t7_stress_test.go`：同一 `RTXSAPIObj` 循环 Subscribe/Close 100 次，同时订阅 OnRecvMessage+OnAppStop。goroutine 2→2 (peak 2)、heap 0.27→0.32MB，无泄漏无崩溃。不依赖 Server 在线 |
+| T9 完整生命周期压力测试 | PASS | `rtx_lifecycle_stress_test.go`：同一新 GUID 循环 Register→Start→Subscribe→Close→Stop→UnRegister。前 64 轮 goroutine 2→2、heap 0.27→0.30MB 无泄漏；第 65 轮触及 SDK 应用池上限（-17714 应用已满，进程内累积约 64 槽位），测试识别为已知边界并优雅停止。印证"注册持久化、禁止进程内反复 RegisterApp" |
 | 多 DispID 路由（010 原 T6） | PASS | `sink/routing_windows_test.go`（白盒单测，CI 可跑）：DispID=1/2 各进各的 Handler、无串线，未订阅 DispID 被忽略；386/amd64 双架构全绿 |
 | 72h 老化进程 | RUNNING | `examples/rtx/cmd/aging`：一个 rtx-proto 长连接每 3 秒发一次 IM、OnAppStop 事件驱动重连、1 分钟输出一次 goroutine/内存指标。已从定时反注册重订阅改为事件驱动 StartApp-only 重连（见下） |
 
@@ -33,6 +34,7 @@ RTX 组件是 32 位，必须 `GOARCH=386`。事件源是 `rootObj.CreateAPIObj`
 - **重订阅所有权 bug（已修复）**：`sink.Subscribe` 曾用 `Close` 释放调用方借出的 `cfg.Dispatch`，第二次订阅时 RTXSAPIObj 已失效，`QueryInterface(IConnectionPointContainer)` 报 E_NOINTERFACE。现用 `ownsDisp` 区分所有权（借出不释放 / ProgID 自建才释放），并缓存首次发现的 EventIID。回归用例 `TestResubProbe` 覆盖这两种场景。
 - **定时反注册重订阅是反面模式（已废弃）**：aging 原每 30 分钟 `StopApp→UnRegisterApp→Subscribe→RegisterApp→StartApp`，第 3 轮（90 分钟）报 `StartApp: 应用已启动` FATAL。根因是注册持久化 + Stop/UnRegister 错误被吞。已改为 **OnAppStop 事件驱动重连**：订阅 OnAppStop(DispID=2) → 退避（默认 5s，翻倍上限 60s）→ 只 `StartApp`，绝不反注册、不重订阅、不重新发现 IID。首启也改为「先 StartApp，仅 -12758 才 RegisterApp 一次」。正确性依据见 `D:/code/rtx/RTX-SDK-注册与重连避坑.md`。自测钩子 `-reconnect-test <间隔>` 可周期注入重连验证链路。
 - **SDK 错误码提取坑**：`IDispatch::Invoke` 抛异常时 go-ole 返回 `OleError{hr=DISP_E_EXCEPTION(0x80020009), subError=ole.EXCEPINFO(值类型)}`，真正的 SDK 码（`EXCEPINFO.SCODE()=-12758`）藏在 SubError 里。只判断 `OleError.Code()` 会误判，必须取 `oe.SubError().(ole.EXCEPINFO).SCODE()`。
+- **SDK 应用池上限（T9 实测）**：同一进程内反复 `RegisterApp` 每次占一个应用槽位，`StopApp` 不释放，累积约 64 个后 `StartApp` 报 `-17714`「应用SDK:可以支持的应用已满」。加 100ms 间隔仍在第 65 轮失败，证明是进程内状态累积而非时序；新进程用同 GUID 可从零开始，非服务端僵尸注册。这正是 VB6 注释"应用注册次数多导致问题"的精确复现——**正式项目必须注册一次、反复 StartApp，禁止在进程内反复 RegisterApp**。
 - FATAL 路径的孤儿进程：`os.Exit` 跳过 defer，现改为显式 `fail()` 先 cancel rtxcli 子进程再退出。
 - rtx-proto 的 0412 密码派生在新环境需要修正：非空密码按 **16 字节固定缓冲区**派生，即 `Kpwd = MD5(password + NUL padding to 16B)`；密码 `0` 对应 `MD5("0" + 15×NUL)`。空密码仍为 `MD5("")`。
 - 老化进程使用 rtxcli 新增的 `-repeat` 模式：登录一次后长连接高频发送，避免每 3 秒重新登录（登录握手本身约 15 秒）。rtxcli 输出 `SEND text=...`，老化进程据此校验事件前缀。
@@ -46,6 +48,10 @@ GOARCH=386 go test -tags=integration -count=1 -v ./examples/rtx
 # 连接真实 RTX Server：追加 T5/T6（默认跳过）
 GOCOM_RTX_SERVER=192.168.168.232 GOARCH=386 \
   go test -tags=integration -count=1 -v -run 'TestT5|TestT6' ./examples/rtx
+
+# T9 完整生命周期压力测试（约 130 秒；探测 SDK 应用池上限）
+GOCOM_RTX_SERVER=192.168.168.232 GOARCH=386 \
+  go test -tags=integration -count=1 -v -timeout 10m -run TestLifecycleStress100 ./examples/rtx
 ```
 
 T6 会用 `GOCOM_RTXCLI` 指定的 rtx-proto 客户端发消息，默认路径：
