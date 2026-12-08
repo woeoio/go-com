@@ -19,7 +19,7 @@ RTX 组件是 32 位，必须 `GOARCH=386`。事件源是 `rootObj.CreateAPIObj`
 | T6 OnRecvMessage 端到端 | PASS | rtx-proto 模拟 `Dong` 登录并发 IM 给 `dzh`；sink 收到 `OnRecvMessage`，解析出 `Sender=Dong`、`Receivers=dzh`、`Content` 为完整 RTXCData |
 | T7 反复订阅/退订 100 次 | PASS | `rtx_t7_stress_test.go`：同一 `RTXSAPIObj` 循环 Subscribe/Close 100 次，同时订阅 OnRecvMessage+OnAppStop。goroutine 2→2 (peak 2)、heap 0.27→0.32MB，无泄漏无崩溃。不依赖 Server 在线 |
 | 多 DispID 路由（010 原 T6） | PASS | `sink/routing_windows_test.go`（白盒单测，CI 可跑）：DispID=1/2 各进各的 Handler、无串线，未订阅 DispID 被忽略；386/amd64 双架构全绿 |
-| 72h 老化进程 | RUNNING | `examples/rtx/cmd/aging`：一个 rtx-proto 长连接每 3 秒发一次 IM、30 分钟重订阅一次、1 分钟输出一次 goroutine/内存指标。曾于 30 分钟首轮重订阅时退出，已修复（见下） |
+| 72h 老化进程 | RUNNING | `examples/rtx/cmd/aging`：一个 rtx-proto 长连接每 3 秒发一次 IM、OnAppStop 事件驱动重连、1 分钟输出一次 goroutine/内存指标。已从定时反注册重订阅改为事件驱动 StartApp-only 重连（见下） |
 
 ## 本次发现
 
@@ -30,7 +30,9 @@ RTX 组件是 32 位，必须 `GOARCH=386`。事件源是 `rootObj.CreateAPIObj`
 - RTX Server 的 `RegisterApp` 要求 `AppName` 是服务端认可的名称；任意自定义名会报“无效的应用名”。SDK 文档示例名 `RTXSTestApp` 可用。`ServerPort` 文档类型是 `short`，Go 侧应传 `int16`。
 - RTXSAPIObj 的事件经 STA 消息队列投递（**这是 COM 连接点事件的通用机制，非 RTX 独有**；完整判定表见仓库根目录 `README.md` 的「STA 消息泵：什么时候必须」）。仅在 Go goroutine 上 `runtime.LockOSThread` + `CoInitializeEx` 不够，必须在同一线程周期性调用 `sink.PumpSTA()`，否则 `OnRecvMessage` 不会到达。C# WinForms / VB6 示例能收到，是因为它们自带 Windows 消息循环。
 - `IRTXSAPIMessage` 这类接口参数只在 COM 回调期间有效。`sink.convertArgs` 现在会对 `IDispatch`/`IUnknown` 参数先 `AddRef`，消费方用完必须 `Release`。
-- **重订阅所有权 bug（已修复）**：`sink.Subscribe` 曾用 `Close` 释放调用方借出的 `cfg.Dispatch`，第二次订阅时 RTXSAPIObj 已失效，`QueryInterface(IConnectionPointContainer)` 报 E_NOINTERFACE，老化进程在 30 分钟首轮重订阅时退出并留下孤儿 rtxcli。现用 `ownsDisp` 区分所有权（借出不释放 / ProgID 自建才释放），并缓存首次发现的 EventIID 供重订阅复用（避免 `UnRegisterApp` 后类型信息失效 `0x800401FD`）。回归用例 `TestResubProbe` 覆盖这两种场景。
+- **重订阅所有权 bug（已修复）**：`sink.Subscribe` 曾用 `Close` 释放调用方借出的 `cfg.Dispatch`，第二次订阅时 RTXSAPIObj 已失效，`QueryInterface(IConnectionPointContainer)` 报 E_NOINTERFACE。现用 `ownsDisp` 区分所有权（借出不释放 / ProgID 自建才释放），并缓存首次发现的 EventIID。回归用例 `TestResubProbe` 覆盖这两种场景。
+- **定时反注册重订阅是反面模式（已废弃）**：aging 原每 30 分钟 `StopApp→UnRegisterApp→Subscribe→RegisterApp→StartApp`，第 3 轮（90 分钟）报 `StartApp: 应用已启动` FATAL。根因是注册持久化 + Stop/UnRegister 错误被吞。已改为 **OnAppStop 事件驱动重连**：订阅 OnAppStop(DispID=2) → 退避（默认 5s，翻倍上限 60s）→ 只 `StartApp`，绝不反注册、不重订阅、不重新发现 IID。首启也改为「先 StartApp，仅 -12758 才 RegisterApp 一次」。正确性依据见 `D:/code/rtx/RTX-SDK-注册与重连避坑.md`。自测钩子 `-reconnect-test <间隔>` 可周期注入重连验证链路。
+- **SDK 错误码提取坑**：`IDispatch::Invoke` 抛异常时 go-ole 返回 `OleError{hr=DISP_E_EXCEPTION(0x80020009), subError=ole.EXCEPINFO(值类型)}`，真正的 SDK 码（`EXCEPINFO.SCODE()=-12758`）藏在 SubError 里。只判断 `OleError.Code()` 会误判，必须取 `oe.SubError().(ole.EXCEPINFO).SCODE()`。
 - FATAL 路径的孤儿进程：`os.Exit` 跳过 defer，现改为显式 `fail()` 先 cancel rtxcli 子进程再退出。
 - rtx-proto 的 0412 密码派生在新环境需要修正：非空密码按 **16 字节固定缓冲区**派生，即 `Kpwd = MD5(password + NUL padding to 16B)`；密码 `0` 对应 `MD5("0" + 15×NUL)`。空密码仍为 `MD5("")`。
 - 老化进程使用 rtxcli 新增的 `-repeat` 模式：登录一次后长连接高频发送，避免每 3 秒重新登录（登录握手本身约 15 秒）。rtxcli 输出 `SEND text=...`，老化进程据此校验事件前缀。
@@ -64,7 +66,7 @@ GOARCH=386 go build -o .tmp/rtx-aging.exe ./examples/rtx/cmd/aging
 
 ```powershell
 Start-Process -FilePath 'D:\code\go\go-com\.tmp\rtx-aging.exe' `
-  -ArgumentList @('-duration','72h','-send-every','3s','-resubscribe-every','30m','-status-every','1m','-log','D:\code\go\go-com\.tmp\rtx-aging-72h-3s.log') `
+  -ArgumentList @('-duration','72h','-send-every','3s','-reconnect-base','5s','-reconnect-max','60s','-status-every','1m','-log','D:\code\go\go-com\.tmp\rtx-aging-72h-3s.log') `
   -WorkingDirectory 'D:\code\go\go-com' -WindowStyle Normal
 ```
 
@@ -72,7 +74,7 @@ Start-Process -FilePath 'D:\code\go\go-com\.tmp\rtx-aging.exe' `
 
 ```cmd
 cd /d D:\code\go\go-com
-.tmp\rtx-aging.exe -duration 72h -send-every 3s -resubscribe-every 30m -status-every 1m -log .tmp\rtx-aging-72h-3s.log
+.tmp\rtx-aging.exe -duration 72h -send-every 3s -reconnect-base 5s -reconnect-max 60s -status-every 1m -log .tmp\rtx-aging-72h-3s.log
 ```
 
 T5 可用环境变量：
