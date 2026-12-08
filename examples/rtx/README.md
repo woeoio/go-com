@@ -17,6 +17,8 @@ RTX 组件是 32 位，必须 `GOARCH=386`。事件源是 `rootObj.CreateAPIObj`
 | T4 Advise/Unadvise | PASS | 用发现的 EventIID 调 `sink.Subscribe` 成功建立/关闭连接点订阅，证明 IID 不是误读 |
 | T5 真实 Server 注册 | PASS | `GOCOM_RTX_SERVER=192.168.168.232` 下 `RegisterApp` 成功，`UnRegisterApp` 清理成功；事件泵在注册期间稳定，未收到消息符合预期 |
 | T6 OnRecvMessage 端到端 | PASS | rtx-proto 模拟 `Dong` 登录并发 IM 给 `dzh`；sink 收到 `OnRecvMessage`，解析出 `Sender=Dong`、`Receivers=dzh`、`Content` 为完整 RTXCData |
+| T7 反复订阅/退订 100 次 | PASS | `rtx_t7_stress_test.go`：同一 `RTXSAPIObj` 循环 Subscribe/Close 100 次，同时订阅 OnRecvMessage+OnAppStop。goroutine 2→2 (peak 2)、heap 0.27→0.32MB，无泄漏无崩溃。不依赖 Server 在线 |
+| 多 DispID 路由（010 原 T6） | PASS | `sink/routing_windows_test.go`（白盒单测，CI 可跑）：DispID=1/2 各进各的 Handler、无串线，未订阅 DispID 被忽略；386/amd64 双架构全绿 |
 | 72h 老化进程 | RUNNING | `examples/rtx/cmd/aging`：一个 rtx-proto 长连接每 3 秒发一次 IM、30 分钟重订阅一次、1 分钟输出一次 goroutine/内存指标。曾于 30 分钟首轮重订阅时退出，已修复（见下） |
 
 ## 本次发现
