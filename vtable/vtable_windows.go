@@ -200,3 +200,24 @@ func hr32(hr int32) uint32 { return uint32(hr) }
 
 // hrPtr 同上，转成 uintptr（syscall.NewCallback 回调返回类型）。
 func hrPtr(hr int32) uintptr { return uintptr(uint32(hr)) }
+
+// SetByRefBool 把 v 当作 VT_BYREF|VT_BOOL 参数，向其指针写入 VARIANT_BOOL。
+// COM 的 VARIANT_BOOL 是 2 字节：VARIANT_TRUE=-1(0xFFFF)，VARIANT_FALSE=0。
+// 事件源（如 RTX SDK 的 VB6 组件）据此决定是否保留临时文件，必须在
+// IDispatch::Invoke 返回前同步回写才生效。
+// 用函数而非方法，避免 386/amd64 各写一份；两平台 RawVARIANT.Val 都是 int64 存指针。
+// 返回 true 表示类型匹配且已回写；false 表示不是 byref bool 或指针为空。
+func SetByRefBool(v *RawVARIANT, value bool) bool {
+	if v == nil || v.VT != (0x4000|0x000B) || v.Val == 0 { // VT_BYREF|VT_BOOL
+		return false
+	}
+	// 把 Val 的位模式重解释为指针：避免 int64→uintptr→Pointer 的 vet 告警，
+	// 在 386（指针 4 字节，取低位）与 amd64（8 字节）下都成立。
+	p := (*int16)(*(*unsafe.Pointer)(unsafe.Pointer(&v.Val)))
+	if value {
+		*p = -1 // VARIANT_TRUE
+	} else {
+		*p = 0 // VARIANT_FALSE
+	}
+	return true
+}

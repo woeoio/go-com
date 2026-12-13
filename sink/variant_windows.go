@@ -46,3 +46,33 @@ func convertArgs(params *vtable.RawDISPPARAMS) []VariantValue {
 	}
 	return out
 }
+
+// newSyncEvent 从原始 DISPPARAMS 构造同步事件：Args 供读取，raw 供回写。
+// Args 仍按自然序排列；raw 保留逆序布局，SetOutBool 内部负责换算。
+func newSyncEvent(dispID int32, name string, params *vtable.RawDISPPARAMS) *SyncEvent {
+	return &SyncEvent{
+		DispID: dispID,
+		Name:   name,
+		Args:   convertArgs(params),
+		raw:    params,
+	}
+}
+
+// SetOutBool 把自然序第 index 个 [out] VARIANT_BOOL 参数回写为 value。
+// 自然序 index → rgvarg 逆序下标 = CArgs-1-index（与 convertArgs 同一约定）。
+// 例：OnFileUploaded(bstrInfo, [out] pbDownload) 共 2 参，pbDownload 是自然序
+// 第 1 个（index=1），对应 rgvarg[0]。
+// 返回 false 表示索引越界、参数不是 VT_BYREF|VT_BOOL 或指针为空。
+// 仅在 SyncHandler 调用期间有效。
+func (e *SyncEvent) SetOutBool(index int, value bool) bool {
+	if e == nil || e.raw == nil || e.raw.Rgvarg == nil {
+		return false
+	}
+	n := int(e.raw.CArgs)
+	if index < 0 || index >= n {
+		return false
+	}
+	items := unsafe.Slice(e.raw.Rgvarg, n)
+	raw := &items[n-1-index]
+	return vtable.SetByRefBool(raw, value)
+}

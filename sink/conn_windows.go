@@ -53,9 +53,10 @@ type Conn struct {
 	point    *ole.IConnectionPoint
 	cookie   uint32
 	sinkObj  *sinkObject
-	events   chan Event
-	handlers map[int32]Handler
-	names    map[int32]string
+	events       chan Event
+	handlers     map[int32]Handler
+	syncHandlers map[int32]SyncHandler
+	names        map[int32]string
 
 	closed    int32
 	done      chan struct{}
@@ -75,7 +76,7 @@ func Subscribe(cfg Config) (*Conn, error) {
 	if cfg.Channel <= 0 {
 		cfg.Channel = 1024
 	}
-	if len(cfg.Handlers) == 0 {
+	if len(cfg.Handlers) == 0 && len(cfg.SyncHandlers) == 0 {
 		return nil, ErrBadConfig
 	}
 
@@ -149,19 +150,23 @@ func Subscribe(cfg Config) (*Conn, error) {
 
 	// 4. 构造 Conn 与 sink 对象
 	c := &Conn{
-		disp:     disp,
-		ownsDisp: ownsDisp,
-		events:   make(chan Event, cfg.Channel),
-		handlers: make(map[int32]Handler, len(cfg.Handlers)),
-		names:    make(map[int32]string, len(cfg.Handlers)+len(discovered)),
-		done:     make(chan struct{}),
-		ownsCOM:  ownsCOM,
+		disp:         disp,
+		ownsDisp:     ownsDisp,
+		events:       make(chan Event, cfg.Channel),
+		handlers:     make(map[int32]Handler, len(cfg.Handlers)),
+		syncHandlers: make(map[int32]SyncHandler, len(cfg.SyncHandlers)),
+		names:        make(map[int32]string, len(cfg.Handlers)+len(cfg.SyncHandlers)+len(discovered)),
+		done:         make(chan struct{}),
+		ownsCOM:      ownsCOM,
 	}
 	for _, info := range discovered {
 		c.names[info.DispID] = info.Name
 	}
 	for id, h := range cfg.Handlers {
 		c.handlers[id] = h
+	}
+	for id, h := range cfg.SyncHandlers {
+		c.syncHandlers[id] = h
 	}
 
 	c.sinkObj = &sinkObject{conn: c}
@@ -194,9 +199,15 @@ func Subscribe(cfg Config) (*Conn, error) {
 }
 
 // onInvoke 是 COM 事件回调（运行在 COM/STA 线程）。
-// 纪律：只做参数解析 + 塞 channel，绝不做慢操作或业务处理。
+// 纪律：异步路径只做参数解析 + 塞 channel；同步路径直接调用 SyncHandler，
+// 二者都绝不在本线程做慢操作。同步处理器由业务保证快速返回（用于回写 [out] 参数）。
 func (c *Conn) onInvoke(this *vtable.DispatchObject, dispID int32, flags int16, params *vtable.RawDISPPARAMS) int32 {
 	if atomic.LoadInt32(&c.closed) != 0 {
+		return comerr.S_OK
+	}
+	// 同步处理器优先：在 COM 回调线程内直接执行，使 [out] 参数回写赶在 Invoke 返回前生效。
+	if sh := c.syncHandlers[dispID]; sh != nil {
+		_ = sh(context.Background(), newSyncEvent(dispID, c.names[dispID], params))
 		return comerr.S_OK
 	}
 	if _, ok := c.handlers[dispID]; !ok {
